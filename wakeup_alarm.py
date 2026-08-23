@@ -773,6 +773,36 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             for item in (row.get("custom_reminders") or [])
             if item.get("status") in {"registering", "scheduled", "triggered", "delivering"}
         )
+        mobile_context_getter = getattr(self, "mobile_context", None)
+        mobile_observations: list[dict[str, Any]] = []
+        if callable(mobile_context_getter):
+            mobile_rows = list(rows)
+            allowed_mobile_user = _single_line(
+                (configuration.get("mobile") or {}).get("allowed_user_id")
+                if isinstance(configuration, dict)
+                else "",
+                120,
+            )
+            if allowed_mobile_user and not any(
+                _single_line(row.get("user_id"), 120) == allowed_mobile_user for row in mobile_rows
+            ):
+                mobile_rows.append({"user_id": allowed_mobile_user, "label": allowed_mobile_user})
+            for row in mobile_rows:
+                user_id = _single_line(row.get("user_id"), 120)
+                try:
+                    context = mobile_context_getter(user_id) if user_id else {}
+                except Exception:
+                    context = {}
+                context = context if isinstance(context, dict) else {}
+                mobile_observations.append(
+                    {
+                        "user_id": user_id,
+                        "label": _single_line(row.get("label") or user_id, 80),
+                        "device": context.get("device") if isinstance(context.get("device"), dict) else {},
+                        "activity": context.get("activity") if isinstance(context.get("activity"), dict) else {},
+                        "telemetry": context.get("telemetry") if isinstance(context.get("telemetry"), dict) else {},
+                    }
+                )
         return {
             "global_enabled": bool(getattr(self, "enable_experimental_bluetooth_wakeup", False)),
             "consent_version": self._REALITY_TOUCH_CONSENT_VERSION,
@@ -782,6 +812,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             "audio_output": self._reality_touch_audio_snapshot(),
             "camera": self._reality_touch_camera_page_snapshot(),
             "configuration": configuration,
+            "mobile_observations": mobile_observations,
             "counts": {
                 "users": len(rows),
                 "consented": consented,

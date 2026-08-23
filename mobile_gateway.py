@@ -214,9 +214,14 @@ class MobileGatewayMixin:
         return bool(self._cfg_bool("mobile.screen_upload_enabled", True))
 
     def _mobile_telemetry_enabled(self) -> bool:
+        if hasattr(self, "health_enabled"):
+            return bool(getattr(self, "health_enabled"))
         return bool(self._cfg_bool("mobile.telemetry_enabled", False))
 
     def _mobile_telemetry_ttl(self) -> int:
+        configured = getattr(self, "health_ttl_seconds", None)
+        if configured is not None:
+            return max(60, min(7 * 24 * 60 * 60, int(configured)))
         return max(60, min(7 * 24 * 60 * 60, self._cfg_int("mobile.telemetry_ttl_seconds", 3600, 60, 7 * 24 * 60 * 60)))
 
     def _mobile_activity_enabled(self) -> bool:

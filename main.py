@@ -13,6 +13,8 @@ import sys
 import time
 import uuid
 import zoneinfo
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,7 @@ from .wakeup_alarm import WakeupAlarmMixin
 
 
 PLUGIN_NAME = "astrbot_plugin_reality_companion"
-PLUGIN_VERSION = "0.2.8"
+PLUGIN_VERSION = "0.3.0"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 MANAGED_PAGE_MESSAGE = (
     "当前能力已由“我会永远陪着你”统一管理，请前往陪伴插件的“陪伴面板”继续操作。"
@@ -140,56 +142,6 @@ class RealityCompanionExtensionAPI:
 
     def page_snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(self._plugin._reality_touch_page_snapshot())
-
-    def list_external_reality_capabilities(self) -> list[dict[str, Any]]:
-        """Expose provider metadata without exposing provider internals."""
-        api = self._plugin._private_companion_api()
-        getter = getattr(api, "list_reality_touch_providers", None) if api is not None else None
-        result = getter() if callable(getter) else []
-        return result if isinstance(result, list) else []
-
-    async def call_external_reality_capability(
-        self,
-        provider: str,
-        operation: str,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Call a registered provider; failures stay isolated from audio/chat."""
-        api = self._plugin._private_companion_api()
-        caller = getattr(api, "call_reality_touch_provider", None) if api is not None else None
-        if not callable(caller):
-            return {"ok": False, "reason": "private_companion_unavailable"}
-        normalized_operation = _single_line(operation, 64).lower()
-        request = dict(payload or {})
-        if normalized_operation in {"run_scene", "control_device", "get_health_summary"}:
-            user_id = _single_line(request.get("user_id"), 120)
-            context_getter = getattr(api, "get_reality_touch_host_context", None)
-            context = context_getter(user_id) if callable(context_getter) else {}
-            if not isinstance(context, dict) or context.get("eligible") is not True:
-                return {"ok": False, "reason": "user_not_authorized"}
-            if normalized_operation in {"run_scene", "control_device"} and request.get("confirmed") is not True:
-                return {"ok": False, "reason": "explicit_confirmation_required"}
-        try:
-            result = await caller(provider, normalized_operation, request)
-        except Exception:
-            return {"ok": False, "reason": "provider_call_failed"}
-        return result if isinstance(result, dict) else {"ok": bool(result)}
-
-    async def resolve_external_reality_request(self, user_id: str, request: str) -> dict[str, Any]:
-        """Let the companion model translate a natural-language home/health request."""
-        api = self._plugin._private_companion_api()
-        resolver = getattr(api, "resolve_reality_touch_request", None) if api is not None else None
-        if not callable(resolver):
-            return {"ok": False, "reason": "private_companion_planner_unavailable"}
-        context_getter = getattr(api, "get_reality_touch_host_context", None)
-        context = context_getter(user_id) if callable(context_getter) else {}
-        if not isinstance(context, dict) or context.get("eligible") is not True:
-            return {"ok": False, "reason": "user_not_authorized"}
-        try:
-            result = await resolver(_single_line(user_id, 120), _single_line(request, 500))
-        except Exception:
-            return {"ok": False, "reason": "planner_failed"}
-        return result if isinstance(result, dict) else {"ok": bool(result)}
 
     async def page_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._plugin._perform_page_action(dict(payload or {}))
@@ -403,6 +355,13 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         self.tts_local_playback_volume = self._cfg_int(
             "audio.default_playback_volume", 35, 0, 100
         )
+        self.home_enabled = self._cfg_bool("home.enabled", False)
+        self.home_provider = self._cfg_str("home.provider", "home_assistant") or "home_assistant"
+        self.home_base_url = self._cfg_str("home.base_url", "").rstrip("/")
+        self.home_default_area = self._cfg_str("home.default_area", "")
+        self.home_request_timeout_seconds = self._cfg_int("home.request_timeout_seconds", 5, 1, 30)
+        self.health_enabled = self._cfg_bool("health.enabled", False)
+        self.health_ttl_seconds = self._cfg_int("health.ttl_seconds", 3600, 60, 604800)
 
     def _load_data(self) -> dict[str, Any]:
         if not self.data_file.is_file():
@@ -849,6 +808,9 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
             "available": True,
             "enabled": bool(self.enable_experimental_bluetooth_wakeup),
             "camera_enabled": bool(self.enable_reality_touch_camera),
+            "home_enabled": bool(self.home_enabled),
+            "home_available": bool(self.home_enabled and self.home_base_url and self._cfg_str("home.access_token", "")),
+            "health_enabled": bool(self.health_enabled),
             "private_companion_linked": managed,
             "managed_by_private_companion": managed,
             "users": len(self.data.get("users", {})) if isinstance(self.data.get("users"), dict) else 0,
@@ -1065,29 +1027,23 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
 
     @filter.llm_tool(name="pc_reality_touch_action")
     async def pc_reality_touch_action(self, event: AstrMessageEvent, request: str) -> str:
-        """将自然语言家居/健康请求交给现实触及能力规划器。"""
+        """Handle one explicit home or health request using local module settings."""
         user_id = self._private_user_id_for_event(event)
         user = self._user(user_id, create=False)
         if not isinstance(user, dict) or not self._reality_touch_audio_consented(user):
             return "现实触及尚未完成本机音频授权。"
-        result = await self.extension_api.resolve_external_reality_request(user_id, request)
+        if any(token in request for token in ("健康", "身体", "心率", "步数", "睡眠", "血氧", "体温")):
+            context = self.mobile_context(user_id)
+            telemetry = context.get("telemetry") if isinstance(context, dict) else {}
+            if isinstance(telemetry, dict) and telemetry.get("available"):
+                return _single_line(telemetry.get("summary"), 300) or "已收到最近健康数据。"
+            return "当前没有可用的手机健康数据。"
+        result = await self._home_request(request)
         if result.get("ok") is not True:
             return "现实触及暂时无法完成该请求，请稍后再试。"
         if result.get("handled") is False:
             return "这句话暂时没有明确的家居或健康操作，我先不替你操作设备。"
-        if result.get("operation") == "run_scene":
-            if result.get("reason") == "explicit_confirmation_required":
-                return "这个家居场景需要你明确确认后才能执行。"
-            if result.get("ok") is True:
-                return f"已执行米家场景：{_single_line(result.get('scene_name'), 80) or '指定场景'}。"
-            return "米家场景执行失败，现实触及没有声称已经完成。"
-        if result.get("operation") == "control_device":
-            if result.get("reason") == "explicit_confirmation_required":
-                return "这个设备控制需要你明确确认后才能执行。"
-            if result.get("ok") is True:
-                return "设备控制已执行。"
-            return "设备控制失败，现实触及没有声称已经完成。"
-        return "已获取相关现实状态，具体结果将在当前回复中继续说明。"
+        return _single_line(result.get("summary"), 300) or "家居请求已处理。"
 
     @filter.llm_tool(name="pc_reality_touch_camera_snapshot")
     async def pc_reality_touch_camera_snapshot(self, event: AstrMessageEvent, purpose: str) -> str:
@@ -1366,6 +1322,47 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
                 result = self._reality_touch_scan_camera_devices()
             elif action in {"save_global_config", "save_config"}:
                 result = await self._reality_touch_save_global_config(payload)
+            elif action in {"home_request", "external_reality_request", "reality_touch_request"}:
+                user_id = _single_line(payload.get("user_id"), 120)
+                request_text = _single_line(payload.get("request"), 500)
+                if not user_id or not request_text:
+                    raise ValueError("请选择用户并填写现实触及请求")
+                if any(token in request_text for token in ("健康", "身体", "心率", "步数", "睡眠", "血氧", "体温")):
+                    context = self.mobile_context(user_id)
+                    telemetry = context.get("telemetry") if isinstance(context, dict) else {}
+                    telemetry = telemetry if isinstance(telemetry, dict) else {}
+                    reason = _single_line(telemetry.get("reason"), 64)
+                    result = {
+                        "ok": True,
+                        "handled": True,
+                        "operation": "get_health_summary",
+                        "available": bool(telemetry.get("available")),
+                        "summary": _single_line(
+                            telemetry.get("summary")
+                            or {
+                                "telemetry_disabled": "健康数据接收开关未开启",
+                                "no_recent_telemetry": "手机尚未上报健康数据",
+                                "telemetry_expired": "最近健康数据已过期",
+                            }.get(reason, "暂无可用健康数据"),
+                            300,
+                        ),
+                        "telemetry": telemetry,
+                    }
+                else:
+                    result = await self._home_request(request_text)
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    reason_labels = {
+                        "user_not_authorized": "该用户尚未完成现实触及授权",
+                        "home_disabled": "家居模块未启用",
+                        "home_not_configured": "请先在家居模块填写服务地址和访问令牌",
+                        "home_request_failed": "家居服务请求失败",
+                    }
+                    reason = _single_line(result.get("reason"), 80) if isinstance(result, dict) else ""
+                    return {
+                        "ok": False,
+                        "message": reason_labels.get(reason, "现实触及请求暂时无法处理"),
+                        "result": result if isinstance(result, dict) else {},
+                    }
             elif action in {"select_audio", "select_output"}:
                 result = self._reality_touch_select_audio_device(
                     _single_line(payload.get("device_id"), 96),
@@ -1465,6 +1462,45 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
                 }
         return {"ok": True, "result": result, "data": snapshot}
 
+    async def _home_request(self, request_text: str) -> dict[str, Any]:
+        """Send a small, explicit Home Assistant service request.
+
+        The page intentionally keeps this surface narrow: configuration is
+        local, and device operations are only attempted for obvious on/off
+        requests after the user submits the form.
+        """
+        if not self.home_enabled:
+            return {"ok": False, "reason": "home_disabled"}
+        token = self._cfg_str("home.access_token", "")
+        if not self.home_base_url or not token:
+            return {"ok": False, "reason": "home_not_configured"}
+        text = _single_line(request_text, 500)
+        lowered = text.casefold()
+        service = "turn_on" if any(word in lowered for word in ("打开", "开启", "开灯", "启动")) else "turn_off" if any(word in lowered for word in ("关闭", "关掉", "关灯", "停止")) else ""
+        if not service:
+            return {"ok": False, "reason": "home_request_failed", "message": "目前只支持明确的打开或关闭请求"}
+        area = self.home_default_area or "未指定区域"
+        url = f"{self.home_base_url}/api/services/homeassistant/{service}"
+        body = json.dumps({"area_id": area}).encode("utf-8")
+
+        def send() -> dict[str, Any]:
+            request_obj = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request_obj, timeout=self.home_request_timeout_seconds) as response:
+                    return {"ok": 200 <= int(response.status) < 300, "status": int(response.status)}
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                return {"ok": False, "reason": "home_request_failed", "message": _single_line(exc, 180)}
+
+        result = await asyncio.to_thread(send)
+        if result.get("ok"):
+            result.update({"handled": True, "summary": f"已向家居服务发送{('打开' if service == 'turn_on' else '关闭')}请求：{area}"})
+        return result
+
     def _reality_touch_configuration_snapshot(self) -> dict[str, Any]:
         """Return editable settings without exposing the mobile pairing secret."""
         return {
@@ -1473,6 +1509,20 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
             "timezone": _single_line(self.environment_perception_timezone, 80) or "Asia/Shanghai",
             "authorized_user_ids": sorted(self.authorized_user_ids),
             "audio_default_playback_volume": _safe_int(self.tts_local_playback_volume, 35, 0, 100),
+            "home": {
+                "enabled": bool(self.home_enabled),
+                "provider": _single_line(self.home_provider, 48) or "home_assistant",
+                "base_url": _single_line(self.home_base_url, 240),
+                "access_token_configured": bool(self._cfg_str("home.access_token", "")),
+                "default_area": _single_line(self.home_default_area, 80),
+                "request_timeout_seconds": int(self.home_request_timeout_seconds),
+                "available": bool(self.home_enabled and self.home_base_url and self._cfg_str("home.access_token", "")),
+            },
+            "health": {
+                "enabled": bool(self.health_enabled),
+                "ttl_seconds": int(self.health_ttl_seconds),
+                "available": bool(self.health_enabled and self._mobile_enabled()),
+            },
             "mobile": {
                 "gateway_version": PLUGIN_VERSION,
                 "api_version": MOBILE_API_VERSION,
@@ -1523,6 +1573,24 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         )
 
         mobile = payload.get("mobile") if isinstance(payload.get("mobile"), dict) else {}
+        home = payload.get("home") if isinstance(payload.get("home"), dict) else {}
+        health = payload.get("health") if isinstance(payload.get("health"), dict) else {}
+        for key, value in {
+            "enabled": self._coerce_config_bool(home.get("enabled"), False),
+            "provider": _single_line(home.get("provider"), 48) or "home_assistant",
+            "base_url": _single_line(home.get("base_url"), 240).rstrip("/"),
+            "default_area": _single_line(home.get("default_area"), 80),
+            "request_timeout_seconds": _safe_int(home.get("request_timeout_seconds"), 5, 1, 30),
+        }.items():
+            self._set_group_config_field("home", key, value)
+        home_token = _single_line(home.get("access_token"), 400)
+        if home_token:
+            self._set_group_config_field("home", "access_token", home_token)
+        for key, value in {
+            "enabled": self._coerce_config_bool(health.get("enabled"), False),
+            "ttl_seconds": _safe_int(health.get("ttl_seconds"), 3600, 60, 604800),
+        }.items():
+            self._set_group_config_field("health", key, value)
         mobile_values = {
             "enabled": self._coerce_config_bool(mobile.get("enabled"), False),
             "host": _single_line(mobile.get("host"), 120) or "0.0.0.0",

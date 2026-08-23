@@ -29,6 +29,28 @@
       }
     }
   },
+  "home": {
+    "description": "家居控制",
+    "type": "object",
+    "hint": "独立的家居模块配置。这里只保存连接信息和默认目标，不会自动执行设备操作。",
+    "items": {
+      "enabled": {"description": "启用家居模块", "type": "bool", "default": false},
+      "provider": {"description": "家居服务", "type": "string", "default": "home_assistant", "hint": "当前支持 Home Assistant REST 兼容入口；米家设备可先通过 Home Assistant 暴露。", "condition": {"enabled": true}},
+      "base_url": {"description": "家居服务地址", "type": "string", "default": "", "hint": "填写 Home Assistant 地址，例如 http://127.0.0.1:8123。不要填写带 token 的完整 URL。", "condition": {"enabled": true}},
+      "access_token": {"description": "家居访问令牌", "type": "string", "password": true, "default": "", "hint": "仅保存在现实触及配置中，不会下发给手机端或注入模型。", "condition": {"enabled": true}},
+      "default_area": {"description": "默认区域", "type": "string", "default": "", "hint": "可填写客厅、卧室等区域名，作为页面请求的默认目标。", "condition": {"enabled": true}},
+      "request_timeout_seconds": {"description": "请求超时（秒）", "type": "int", "slider": {"min": 1, "max": 30, "step": 1}, "default": 5, "condition": {"enabled": true}}
+    }
+  },
+  "health": {
+    "description": "健康数据",
+    "type": "object",
+    "hint": "健康是独立的数据接收模块，只读取手机端主动上报的结构化数据。",
+    "items": {
+      "enabled": {"description": "启用健康数据接收", "type": "bool", "default": false},
+      "ttl_seconds": {"description": "健康数据有效期（秒）", "type": "int", "slider": {"min": 60, "max": 604800, "step": 60}, "default": 3600, "condition": {"enabled": true}}
+    }
+  },
   "camera": {
     "description": "摄像头单帧",
     "type": "object",
