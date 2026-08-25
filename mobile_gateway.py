@@ -46,6 +46,12 @@ MOBILE_MAX_SESSIONS_PER_USER = 8
 MOBILE_PROXY_MAX_WS_BYTES = 16 * 1024 * 1024
 MOBILE_TELEMETRY_MAX_MEASUREMENTS = 32
 MOBILE_TELEMETRY_MAX_TYPES = 24
+MOBILE_TELEMETRY_MAX_ACTIVITY_METRICS = 8
+MOBILE_TELEMETRY_MAX_EVENTS = 24
+MOBILE_TELEMETRY_MAX_EVENT_ITEMS = 16
+MOBILE_TELEMETRY_MAX_EVENT_METRICS = 8
+MOBILE_TELEMETRY_MAX_LABEL = 80
+MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE = 40
 MOBILE_ACTIVITY_MAX_LABEL = 80
 MOBILE_ACTIVITY_CATEGORIES = {"video", "music", "browser", "game", "social", "work", "reading", "private", "other"}
 MOBILE_PRIVATE_APP_MARKERS = (
@@ -78,6 +84,21 @@ def _number(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _telemetry_identifier(value: Any, limit: int = 40) -> str:
+    """Normalize a machine-readable telemetry key without accepting prompt text."""
+    value = _clean(value, limit).lower()
+    if not value or not value.isascii() or not all(char.isalnum() or char in "_.-" for char in value):
+        return ""
+    return value
+
+
+def _telemetry_label(value: Any, limit: int = MOBILE_TELEMETRY_MAX_LABEL) -> str:
+    label = _clean(value, limit)
+    if not label or any(marker in label.casefold() for marker in MOBILE_ACTIVITY_LABEL_BLOCKLIST):
+        return ""
+    return label
 
 
 class MobileGatewayMixin:
@@ -754,6 +775,7 @@ class MobileGatewayMixin:
                 "value": round(value, 3),
                 "unit": unit,
                 "captured_at": sample_at,
+                "label": _telemetry_label(raw.get("label")),
             })
         measurements.sort(key=lambda entry: entry["type"])
         activity = item.get("activity") if isinstance(item.get("activity"), dict) else {}
@@ -771,7 +793,7 @@ class MobileGatewayMixin:
             "exercise_minutes": "运动时长",
         }
         for entry in measurements[:MOBILE_TELEMETRY_MAX_MEASUREMENTS]:
-            label = labels.get(entry["type"], entry["type"])
+            label = entry.get("label") or labels.get(entry["type"], entry["type"])
             summary_parts.append(f"{label} {entry['value']} {entry['unit']}")
         if activity_state:
             activity_labels = {
@@ -782,10 +804,68 @@ class MobileGatewayMixin:
                 "sleeping": "睡眠",
                 "unknown": "活动状态未知",
             }
-            text = activity_labels.get(activity_state, activity_state)
+            activity_label = _telemetry_label(activity.get("label"))
+            text = activity_label or activity_labels.get(activity_state, activity_state)
             if activity_duration > 0:
                 text += f"（约 {round(activity_duration, 1)} 分钟）"
             summary_parts.append(f"当前活动：{text}")
+        activity_result = {
+            "type": _telemetry_identifier(activity.get("type") or activity_state, MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE),
+            "state": activity_state,
+            "label": activity_label if activity_state else "",
+            "duration_minutes": round(max(0.0, activity_duration), 1),
+        }
+        for key in ("started_at", "ended_at"):
+            timestamp = _number(activity.get(key))
+            if timestamp:
+                activity_result[key] = timestamp
+        if isinstance(activity.get("metrics"), list):
+            activity_result["metrics"] = [
+                dict(metric) for metric in activity["metrics"] if isinstance(metric, dict)
+            ][:MOBILE_TELEMETRY_MAX_ACTIVITY_METRICS]
+        events: list[dict[str, Any]] = []
+        event_summaries: list[str] = []
+        for raw_event in (item.get("events") or []):
+            if not isinstance(raw_event, dict):
+                continue
+            occurred_at = _number(raw_event.get("occurred_at"))
+            if (
+                not occurred_at
+                or occurred_at - now > 10 * 60
+                or now - occurred_at > 7 * 24 * 60 * 60
+            ):
+                continue
+            event = dict(raw_event)
+            event["type"] = _telemetry_identifier(event.get("type"), MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE)
+            event["label"] = _telemetry_label(event.get("label"))
+            items = [
+                dict(entry) for entry in (event.get("items") or [])
+                if isinstance(entry, dict) and _telemetry_label(entry.get("name"))
+            ][:MOBILE_TELEMETRY_MAX_EVENT_ITEMS]
+            if items:
+                event["items"] = items
+            events.append(event)
+            meal_labels = {
+                "breakfast": "早餐",
+                "lunch": "午餐",
+                "dinner": "晚餐",
+                "snack": "加餐",
+            }
+            title = event.get("label") or meal_labels.get(event.get("meal_type"), "") or event.get("type") or "生活事件"
+            details: list[str] = []
+            for entry in items:
+                item_text = _telemetry_label(entry.get("name"), 80)
+                amount = entry.get("amount")
+                unit = _clean(entry.get("unit"), 16)
+                if isinstance(amount, (int, float)):
+                    item_text += f" {amount:g}{(' ' + unit) if unit else ''}"
+                details.append(item_text)
+            if event.get("calories") is not None:
+                details.append(f"{event['calories']:g} kcal")
+            event_summaries.append(f"{title}" + (f"（{'；'.join(details)}）" if details else ""))
+        events.sort(key=lambda event: _number(event.get("occurred_at")), reverse=True)
+        if event_summaries:
+            summary_parts.append("近期事件：" + "；".join(event_summaries[:8]))
         result = {
             "available": bool(measurements or activity_state),
             "captured_at": captured_at,
@@ -793,10 +873,8 @@ class MobileGatewayMixin:
             "age_seconds": age,
             "source": _clean(item.get("source"), 48) or "external_telemetry",
             "measurements": measurements,
-            "activity": {
-                "state": activity_state,
-                "duration_minutes": round(max(0.0, activity_duration), 1),
-            },
+            "activity": activity_result,
+            "events": events,
             "summary": "；".join(summary_parts),
         }
         if prompt_safe:
@@ -1538,36 +1616,34 @@ class MobileGatewayMixin:
             self._mobile_activity[user_id] = item
         return {"ok": True, "data": self._mobile_activity_snapshot(user_id)}, 200
 
-    async def mobile_telemetry(self) -> tuple[dict[str, Any], int]:
-        """Accept a small, structured snapshot from an authorized external app."""
-        auth = self._mobile_authorize()
-        if not auth:
-            return self._mobile_json_error("未授权的移动端请求", 401)
-        if not self._mobile_telemetry_enabled():
-            return self._mobile_json_error("身体数据接收未在配置中启用", 409)
-        payload = await self._mobile_request_payload()
-        captured_at = _number(payload.get("captured_at"), time.time())
-        if captured_at > 10_000_000_000:
-            captured_at /= 1000.0
-        now = time.time()
-        if not math.isfinite(captured_at) or abs(now - captured_at) > 10 * 60:
-            return self._mobile_json_error("数据时间过旧，请重新上报", 400)
+    @staticmethod
+    def _normalize_telemetry_timestamp(value: Any, fallback: float, now: float, *, max_age: float = 10 * 60) -> float:
+        timestamp = _number(value, fallback)
+        if timestamp > 10_000_000_000:
+            timestamp /= 1000.0
+        if not math.isfinite(timestamp) or abs(now - timestamp) > max_age:
+            return 0.0
+        return timestamp
 
-        raw_measurements = payload.get("measurements")
-        if not isinstance(raw_measurements, list) or len(raw_measurements) > MOBILE_TELEMETRY_MAX_MEASUREMENTS:
-            return self._mobile_json_error("measurements 必须是最多 32 项的数组", 400)
+    def _normalize_telemetry_measurements(
+        self,
+        raw_measurements: Any,
+        captured_at: float,
+        now: float,
+        *,
+        limit: int = MOBILE_TELEMETRY_MAX_MEASUREMENTS,
+    ) -> dict[str, dict[str, Any]]:
+        if not isinstance(raw_measurements, list):
+            return {}
         normalized: dict[str, dict[str, Any]] = {}
-        for raw in raw_measurements:
+        for raw in raw_measurements[:limit]:
             if not isinstance(raw, dict):
                 continue
-            name = _clean(raw.get("type"), 40).lower()
+            name = _telemetry_identifier(raw.get("type"), MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE)
             unit = _clean(raw.get("unit"), 16)
             value = _number(raw.get("value"), float("nan"))
             if (
                 not name
-                or not name.isascii()
-                or len(name) > 40
-                or not all(char.isalnum() or char in "_.-" for char in name)
                 or not unit
                 or not unit.isascii()
                 or not all(char.isalnum() or char in "%/_-" for char in unit)
@@ -1577,54 +1653,214 @@ class MobileGatewayMixin:
                 continue
             if len(normalized) >= MOBILE_TELEMETRY_MAX_TYPES and name not in normalized:
                 continue
-            sample_time = _number(raw.get("captured_at"), captured_at)
-            if sample_time > 10_000_000_000:
-                sample_time /= 1000.0
-            if not math.isfinite(sample_time) or abs(now - sample_time) > 10 * 60:
+            sample_time = self._normalize_telemetry_timestamp(raw.get("captured_at"), captured_at, now)
+            if not sample_time:
                 continue
             previous = normalized.get(name)
             if previous is None or sample_time >= _number(previous.get("captured_at")):
-                normalized[name] = {
+                sample = {
+                    "type": name,
                     "value": round(value, 3),
                     "unit": unit,
                     "captured_at": sample_time,
                 }
+                label = _telemetry_label(raw.get("label"))
+                if label:
+                    sample["label"] = label
+                normalized[name] = sample
+        return normalized
 
+    def _normalize_telemetry_events(self, raw_events: Any, captured_at: float, now: float) -> list[dict[str, Any]]:
+        if not isinstance(raw_events, list):
+            return []
+        events: list[dict[str, Any]] = []
+        for raw in raw_events[:MOBILE_TELEMETRY_MAX_EVENTS]:
+            if not isinstance(raw, dict):
+                continue
+            event_type = _telemetry_identifier(raw.get("type"), MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE)
+            if not event_type:
+                continue
+            occurred_at = self._normalize_telemetry_timestamp(
+                raw.get("occurred_at"), captured_at, now, max_age=7 * 24 * 60 * 60
+            )
+            if not occurred_at:
+                continue
+            event: dict[str, Any] = {
+                "type": event_type,
+                "occurred_at": occurred_at,
+            }
+            for key in ("event_id", "category", "meal_type"):
+                value = _telemetry_identifier(raw.get(key), 48)
+                if value:
+                    event[key] = value
+            label = _telemetry_label(raw.get("label"))
+            if label:
+                event["label"] = label
+            for key in ("started_at", "ended_at"):
+                if key not in raw:
+                    continue
+                timestamp = self._normalize_telemetry_timestamp(
+                    raw.get(key), occurred_at, now, max_age=7 * 24 * 60 * 60
+                )
+                if timestamp:
+                    event[key] = timestamp
+            duration = _number(raw.get("duration_minutes"), float("nan"))
+            if math.isfinite(duration) and 0 <= duration <= 1440:
+                event["duration_minutes"] = round(duration, 1)
+            calories = _number(raw.get("calories"), float("nan"))
+            if math.isfinite(calories) and 0 <= calories <= 1_000_000:
+                event["calories"] = round(calories, 1)
+
+            items: list[dict[str, Any]] = []
+            raw_items = raw.get("items")
+            if isinstance(raw_items, list):
+                for item in raw_items[:MOBILE_TELEMETRY_MAX_EVENT_ITEMS]:
+                    if not isinstance(item, dict):
+                        continue
+                    name = _telemetry_label(item.get("name"), 80)
+                    if not name:
+                        continue
+                    normalized_item: dict[str, Any] = {"name": name}
+                    amount = _number(item.get("amount"), float("nan"))
+                    if math.isfinite(amount) and 0 <= amount <= 1_000_000:
+                        normalized_item["amount"] = round(amount, 3)
+                    unit = _clean(item.get("unit"), 16)
+                    if unit and unit.isascii() and all(char.isalnum() or char in "%/_-" for char in unit):
+                        normalized_item["unit"] = unit
+                    item_calories = _number(item.get("calories"), float("nan"))
+                    if math.isfinite(item_calories) and 0 <= item_calories <= 1_000_000:
+                        normalized_item["calories"] = round(item_calories, 1)
+                    items.append(normalized_item)
+            if items:
+                event["items"] = items
+
+            metrics = self._normalize_telemetry_measurements(
+                raw.get("metrics"), occurred_at, now,
+                limit=MOBILE_TELEMETRY_MAX_EVENT_METRICS,
+            )
+            if metrics:
+                event["metrics"] = list(metrics.values())
+            if len(event) <= 2:
+                # A bare event type is still useful, but reject an empty object
+                # that only happened to pass timestamp normalization.
+                event["label"] = event_type
+            events.append(event)
+        return events
+
+    def _normalize_mobile_telemetry_payload(self, payload: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
+        now = float(now or time.time())
+        captured_at = self._normalize_telemetry_timestamp(payload.get("captured_at"), now, now)
+        if not captured_at:
+            return None
+        raw_measurements = payload.get("measurements")
+        if not isinstance(raw_measurements, list) or len(raw_measurements) > MOBILE_TELEMETRY_MAX_MEASUREMENTS:
+            return None
+        normalized = self._normalize_telemetry_measurements(raw_measurements, captured_at, now)
+        raw_events = payload.get("events")
+        if raw_events is not None and (not isinstance(raw_events, list) or len(raw_events) > MOBILE_TELEMETRY_MAX_EVENTS):
+            return None
+        events = self._normalize_telemetry_events(raw_events, captured_at, now)
         activity_payload = payload.get("activity") if isinstance(payload.get("activity"), dict) else {}
-        activity_state = _clean(activity_payload.get("state"), 24).lower()
-        allowed_activity_states = {"walking", "running", "cycling", "resting", "sleeping", "unknown"}
-        if activity_state and activity_state not in allowed_activity_states:
-            activity_state = "unknown"
+        activity_type = _telemetry_identifier(activity_payload.get("type") or activity_payload.get("state"), MOBILE_TELEMETRY_MAX_ACTIVITY_TYPE)
+        activity_label = _telemetry_label(activity_payload.get("label"))
         duration = _number(activity_payload.get("duration_minutes"), 0.0)
         if not math.isfinite(duration) or not 0 <= duration <= 1440:
             duration = 0.0
-        if not normalized and not activity_state:
-            return self._mobile_json_error("没有可用的结构化数据", 400)
+        activity: dict[str, Any] = {
+            "type": activity_type,
+            "state": activity_type,
+            "label": activity_label,
+            "duration_minutes": round(duration, 1),
+        }
+        for key in ("started_at", "ended_at"):
+            if key not in activity_payload:
+                continue
+            timestamp = self._normalize_telemetry_timestamp(
+                activity_payload.get(key), now, now, max_age=7 * 24 * 60 * 60
+            )
+            if timestamp:
+                activity[key] = timestamp
+        activity_metrics = self._normalize_telemetry_measurements(
+            activity_payload.get("metrics"), captured_at, now,
+            limit=MOBILE_TELEMETRY_MAX_ACTIVITY_METRICS,
+        )
+        if activity_metrics:
+            activity["metrics"] = list(activity_metrics.values())
+            normalized.update({f"activity.{key}": value for key, value in activity_metrics.items()})
+        if not normalized and not activity_type and not events:
+            return None
+        source = _telemetry_identifier(payload.get("source"), 48) or "external_telemetry"
+        return {
+            "captured_at": captured_at,
+            "source": source,
+            "measurements": normalized,
+            "activity": activity,
+            "events": events,
+        }
 
-        user_id = _clean(auth.get("user_id"), 120)
-        source = _clean(payload.get("source"), 48) or "external_telemetry"
-        if not source.isascii() or not all(char.isalnum() or char in "_.-" for char in source):
-            source = "external_telemetry"
+    def _store_mobile_telemetry(self, user_id: str, normalized: dict[str, Any], *, received_at: float | None = None) -> dict[str, Any]:
+        user_id = _clean(user_id, 120)
+        now = float(received_at or time.time())
         with self._mobile_state_lock:
             previous = self._mobile_telemetry.get(user_id)
             merged = dict(previous) if isinstance(previous, dict) else {}
             measurements = dict(merged.get("measurements") or {})
-            for name, sample in normalized.items():
+            for name, sample in (normalized.get("measurements") or {}).items():
                 old = measurements.get(name)
-                if not isinstance(old, dict) or sample["captured_at"] >= _number(old.get("captured_at")):
+                if not isinstance(old, dict) or _number(sample.get("captured_at")) >= _number(old.get("captured_at")):
                     measurements[name] = sample
+            events_by_key: dict[str, dict[str, Any]] = {}
+            for event in (merged.get("events") or []):
+                if not isinstance(event, dict):
+                    continue
+                key = _telemetry_identifier(event.get("event_id"), 48) or "|".join(
+                    (
+                        _telemetry_identifier(event.get("type"), 40),
+                        str(round(_number(event.get("occurred_at")), 1)),
+                        _telemetry_label(event.get("label"), 80),
+                    )
+                )
+                if key:
+                    events_by_key[key] = event
+            for event in (normalized.get("events") or []):
+                if not isinstance(event, dict):
+                    continue
+                key = _telemetry_identifier(event.get("event_id"), 48) or "|".join(
+                    (
+                        _telemetry_identifier(event.get("type"), 40),
+                        str(round(_number(event.get("occurred_at")), 1)),
+                        _telemetry_label(event.get("label"), 80),
+                    )
+                )
+                if key:
+                    events_by_key[key] = event
+            events = sorted(
+                events_by_key.values(),
+                key=lambda event: _number(event.get("occurred_at")),
+                reverse=True,
+            )[:MOBILE_TELEMETRY_MAX_EVENTS]
             merged.update({
-                "captured_at": max(captured_at, _number(merged.get("captured_at"), captured_at)),
+                "captured_at": max(_number(normalized.get("captured_at"), now), _number(merged.get("captured_at"), now)),
                 "received_at": now,
-                "source": source,
+                "source": normalized.get("source") or "external_telemetry",
                 "measurements": measurements,
-                "activity": {
-                    "state": activity_state,
-                    "duration_minutes": round(duration, 1),
-                },
+                "activity": normalized.get("activity") or {},
+                "events": events,
             })
             self._mobile_telemetry[user_id] = merged
-        return {"ok": True, "data": self._mobile_telemetry_snapshot(user_id)}, 200
+        return self._mobile_telemetry_snapshot(user_id)
+
+    async def mobile_telemetry(self) -> tuple[dict[str, Any], int]:
+        """Accept a bounded, structured snapshot from an authorized external app."""
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error("未授权的移动端请求", 401)
+        if not self._mobile_telemetry_enabled():
+            return self._mobile_json_error("身体数据接收未在配置中启用", 409)
+        normalized = self._normalize_mobile_telemetry_payload(await self._mobile_request_payload())
+        if normalized is None:
+            return self._mobile_json_error("没有可用的结构化数据，或数据时间已过期", 400)
+        return {"ok": True, "data": self._store_mobile_telemetry(auth.get("user_id"), normalized)}, 200
 
     async def mobile_screen_heartbeat(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()

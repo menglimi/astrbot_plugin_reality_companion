@@ -258,6 +258,19 @@ class RealityCompanionExtensionAPI:
     def mobile_context(self, user_id: str = "") -> dict[str, Any]:
         return self._plugin.mobile_context(user_id)
 
+    async def report_telemetry(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Accept structured data from another trusted AstrBot plugin."""
+        normalized_user_id = _single_line(user_id, 120)
+        if not normalized_user_id:
+            return {"ok": False, "reason": "user_id_missing"}
+        if not self._plugin._mobile_telemetry_enabled():
+            return {"ok": False, "reason": "telemetry_disabled"}
+        normalized = self._plugin._normalize_mobile_telemetry_payload(dict(payload or {}))
+        if normalized is None:
+            return {"ok": False, "reason": "invalid_or_expired_payload"}
+        data = self._plugin._store_mobile_telemetry(normalized_user_id, normalized)
+        return {"ok": True, "data": data}
+
     async def record_reality_touch_output(
         self,
         user_id: str,
