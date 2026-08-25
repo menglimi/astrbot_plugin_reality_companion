@@ -6,6 +6,9 @@ let snapshot = null;
 let integration = {};
 let selectedUserId = "";
 let bridgePromise = null;
+let mihomeAutoSyncRevision = "";
+let mihomeQrImage = "";
+let mihomeQrRevision = "";
 
 const THEME_STORAGE_KEY = "reality-companion-ui-v1";
 const DEFAULT_THEME = Object.freeze({
@@ -178,6 +181,14 @@ function configPayload() {
     timezone: $("#timezone").value.trim(),
     audio_default_playback_volume: numberValue("#default-volume", 35),
     authorized_user_ids: $("#authorized-users").value,
+    home: {
+      enabled: $("#home-enabled").checked,
+      provider: "home_assistant",
+      base_url: $("#home-base-url").value.trim(),
+      access_token: $("#home-access-token").value.trim(),
+      default_area: $("#home-default-area").value.trim(),
+      request_timeout_seconds: numberValue("#home-timeout", 5),
+    },
     mobile: {
       enabled: $("#mobile-enabled").checked,
       host: $("#mobile-host").value.trim(),
@@ -262,6 +273,85 @@ function renderDevices(data) {
   $("#camera-min-tier").value = camera.proactive_min_tier ?? 4;
   $("#camera-max-daily").value = camera.proactive_max_daily ?? 1;
   $("#camera-cooldown").value = camera.proactive_cooldown_minutes ?? 240;
+}
+
+function renderHome(data) {
+  const home = data.configuration?.home || {};
+  const mihome = data.mihome && typeof data.mihome === "object" ? data.mihome : {};
+  const available = mihome.available === true;
+  const auth = mihome.auth && typeof mihome.auth === "object" ? mihome.auth : {};
+  const login = mihome.login && typeof mihome.login === "object" ? mihome.login : {};
+  const devices = Array.isArray(mihome.devices) ? mihome.devices : [];
+  const mappings = Array.isArray(mihome.mappings) ? mihome.mappings : [];
+  $("#home-enabled").checked = Boolean(home.enabled);
+  $("#home-base-url").value = home.base_url || "";
+  $("#home-default-area").value = home.default_area || "";
+  $("#home-timeout").value = home.request_timeout_seconds ?? 5;
+  $("#home-access-token").value = "";
+  $("#home-token-note").textContent = home.access_token_configured ? "令牌已配置；留空保持原值。" : "尚未配置令牌。";
+  setBadge($("#home-badge"), home.available ? "服务可用" : (home.enabled ? "待配置" : "未启用"), home.available ? "good" : "warn");
+
+  setBadge($("#mihome-badge"), !available ? "未连接米家插件" : (auth.logged_in ? "已登录" : "可扫码登录"), available && auth.logged_in ? "good" : (available ? "warn" : "bad"));
+  const loginButton = $("#mihome-login");
+  const syncButton = $("#mihome-sync");
+  const logoutButton = $("#mihome-logout");
+  loginButton.disabled = !available || Boolean(auth.login_in_progress);
+  loginButton.textContent = auth.login_in_progress ? "等待扫码确认" : (auth.logged_in ? "重新扫码登录" : "扫码登录米家");
+  syncButton.disabled = !available || !auth.logged_in;
+  logoutButton.disabled = !available || !auth.logged_in;
+  const loginStatus = $("#mihome-login-status");
+  if (login.qr_image) {
+    mihomeQrImage = login.qr_image;
+    mihomeQrRevision = login.qr_revision || mihomeQrRevision;
+  } else if (!login.running) {
+    mihomeQrImage = "";
+    mihomeQrRevision = "";
+  }
+  const qrImage = mihomeQrImage && (!login.qr_revision || !mihomeQrRevision || login.qr_revision === mihomeQrRevision) ? mihomeQrImage : "";
+  if (qrImage || (login.message && login.status !== "idle")) {
+    loginStatus.hidden = false;
+    loginStatus.innerHTML = `${qrImage ? `<img src="${escapeHtml(qrImage)}" alt="米家登录二维码" />` : ""}<span>${escapeHtml(login.message || "请使用米家或小米账号扫码")}</span>`;
+  } else {
+    loginStatus.hidden = true;
+    loginStatus.innerHTML = "";
+  }
+  const actionResult = mihome.mihome_action_result && typeof mihome.mihome_action_result === "object"
+    ? mihome.mihome_action_result
+    : null;
+  const feedback = $("#mihome-feedback");
+  if (actionResult) {
+    const confirmed = actionResult.confirmed === true;
+    const alias = actionResult.alias ? `：${actionResult.alias}` : "";
+    const message = actionResult.message || (actionResult.is_on === true ? `已发送开启请求${alias}` : actionResult.is_on === false ? `已发送关闭请求${alias}` : "米家操作已完成");
+    feedback.hidden = false;
+    feedback.className = `mihome-feedback${confirmed || actionResult.logged_in === false ? " good" : ""}`;
+    feedback.textContent = message;
+  } else {
+    feedback.hidden = true;
+    feedback.textContent = "";
+  }
+  const rows = devices
+    .filter((item) => item && typeof item === "object")
+    .slice(0, 64)
+    .flatMap((item) => {
+      const aliases = Array.isArray(item.aliases) ? item.aliases.filter(Boolean) : [];
+      const label = aliases[0] || item.name || item.model || item.did || "米家设备";
+      const detail = aliases.length > 1 ? `${item.name || item.model || item.did || "米家设备"} · ${aliases.length} 个别名` : (item.name || item.model || item.did || "米家设备");
+      if (!aliases.length) {
+        return [`<div class="mihome-device-row unavailable"><div><b>${escapeHtml(label)}</b><small>${escapeHtml(detail)} · 尚未配置控制别名</small></div><span class="mihome-device-note">可查看</span></div>`];
+      }
+      return aliases.map((alias) => `
+        <div class="mihome-device-row"><div><b>${escapeHtml(alias)}</b><small>${escapeHtml(detail)}</small></div><button class="button compact secondary" type="button" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="true">开</button><button class="button compact danger" type="button" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="false">关</button></div>
+      `);
+    });
+  $("#mihome-devices").innerHTML = rows.length
+    ? rows.join("")
+    : `<div class="empty-state compact-empty"><b>${available ? (auth.logged_in ? "暂无已同步设备" : "登录后即可同步设备") : "米家模块暂不可用"}</b><span>${available && auth.logged_in ? "点击“同步设备”刷新设备清单；只有配置过控制别名的设备可执行开关操作。" : "请刷新现实触及页，米家账号凭证仍由米家模块保管。"}</span></div>`;
+  $("#mihome-mappings").innerHTML = available && auth.logged_in ? `
+    <div class="mihome-mapping-head"><div><b>设备控制别名</b><small>为同步到的设备填写易记别名；保存后可直接在现实触及页开关控制。</small></div><button class="button compact secondary" type="button" id="mihome-add-mapping">新增</button></div>
+    <div id="mihome-mapping-list">${mappings.length ? mappings.map((item) => `<div class="mihome-mapping-row"><input data-mihome-alias value="${escapeHtml(item.alias || "")}" placeholder="客厅灯"><input data-mihome-did value="${escapeHtml(item.did || "")}" placeholder="设备 DID"><button class="button compact danger" type="button" data-mihome-remove-mapping>移除</button></div>`).join("") : `<div class="empty-state compact-empty"><b>还没有控制别名</b><span>点击“新增”后填写同步设备的 DID 和别名。</span></div>`}</div>
+    <button class="button secondary" type="button" id="mihome-save-mappings">保存设备映射</button>
+  ` : "";
 }
 
 function userStatusBadge(text, good) {
@@ -472,6 +562,7 @@ function render(data) {
   snapshot = data;
   renderOverview(data);
   renderDevices(data);
+  renderHome(data);
   renderUsers(data);
   renderMobile(data);
   $("#connection-dot").className = "connection-dot online";
@@ -481,10 +572,6 @@ function render(data) {
 async function load() {
   const payload = await api("/status");
   integration = payload.integration || {};
-  if (integration.managed_by_private_companion) {
-    showManagedPage(true);
-    return;
-  }
   showManagedPage(false);
   render(payload.data || {});
 }
@@ -492,6 +579,7 @@ async function load() {
 const viewMeta = {
   overview: ["运行概览", "设备状态与近期活动"],
   devices: ["设备与摄像头", "输出路由与单帧视觉参数"],
+  home: ["家居控制", "家庭服务与米家设备"],
   users: ["用户与提醒", "逐用户授权、策略与计划"],
   mobile: ["Android 网关", "陪伴终端连接与隐私边界"],
 };
@@ -546,6 +634,15 @@ $("#global-form").addEventListener("submit", async (event) => {
   const button = $("button[type='submit']", event.currentTarget);
   try { await withBusy(button, () => action(configPayload())); $("#mobile-token").value = ""; toast("基础设置已保存", "success"); } catch (error) { toast(error.message, "error"); }
 });
+$("#home-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("button[type='submit']", event.currentTarget);
+  try {
+    await withBusy(button, () => action(configPayload()));
+    $("#home-access-token").value = "";
+    toast("家庭服务配置已保存", "success");
+  } catch (error) { toast(error.message, "error"); }
+});
 $("#mobile-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = $("button[type='submit']", event.currentTarget);
@@ -587,6 +684,79 @@ $("#camera-form").addEventListener("submit", async (event) => {
     }));
     toast("摄像头配置已保存", "success");
   } catch (error) { toast(error.message, "error"); }
+});
+
+async function runMiHomeAction(payload, successMessage, button = null) {
+  try {
+    await withBusy(button, () => action(payload));
+    toast(successMessage, "success");
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function pollMiHomeLogin(qrRevision = "", attempt = 0) {
+  if (attempt > 150) {
+    toast("米家登录等待已超时，请重新扫码", "error");
+    return;
+  }
+  try {
+    const result = await action({ action: "mihome_login_status", qr_revision: qrRevision });
+    const login = result.data?.mihome?.login || result.mihome?.login || {};
+    const auth = result.data?.mihome?.auth || result.mihome?.auth || {};
+    if (login.running) {
+      window.setTimeout(() => pollMiHomeLogin(login.qr_revision || qrRevision, attempt + 1), 1000);
+      return;
+    }
+    if (auth.logged_in && mihomeAutoSyncRevision !== (login.qr_revision || qrRevision)) {
+      mihomeAutoSyncRevision = login.qr_revision || qrRevision || String(Date.now());
+      await runMiHomeAction({ action: "mihome_sync_devices" }, "米家登录成功，设备已同步", $("#mihome-sync"));
+    }
+  } catch (_) {
+    window.setTimeout(() => pollMiHomeLogin(qrRevision, attempt + 1), 1500);
+  }
+}
+
+$("#mihome-login").addEventListener("click", async (event) => {
+  try {
+    const result = await withBusy(event.currentTarget, () => action({ action: "mihome_start_login" }));
+    const login = result.data?.mihome?.login || result.mihome?.login || {};
+    mihomeAutoSyncRevision = "";
+    mihomeQrImage = "";
+    mihomeQrRevision = login.qr_revision || "";
+    toast("请使用米家或小米账号扫码", "success");
+    if (login.running) pollMiHomeLogin(login.qr_revision || "");
+  } catch (error) { toast(error.message, "error"); }
+});
+$("#mihome-sync").addEventListener("click", (event) => runMiHomeAction({ action: "mihome_sync_devices" }, "米家设备已同步", event.currentTarget));
+$("#mihome-logout").addEventListener("click", (event) => runMiHomeAction({ action: "mihome_logout" }, "米家已退出", event.currentTarget));
+$("#mihome-devices").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-mihome-power]");
+  if (!button) return;
+  runMiHomeAction({
+    action: "mihome_control_power",
+    alias: button.dataset.mihomePower || "",
+    is_on: button.dataset.mihomePowerValue === "true",
+  }, "设备控制请求已返回", button);
+});
+$("#mihome-mappings").addEventListener("click", async (event) => {
+  const add = event.target.closest("#mihome-add-mapping");
+  if (add) {
+    const list = $("#mihome-mapping-list");
+    if (list) {
+      if (list.querySelector(".empty-state")) list.innerHTML = "";
+      list.insertAdjacentHTML("beforeend", `<div class="mihome-mapping-row"><input data-mihome-alias placeholder="客厅灯"><input data-mihome-did placeholder="设备 DID"><button class="button compact danger" type="button" data-mihome-remove-mapping>移除</button></div>`);
+    }
+    return;
+  }
+  const remove = event.target.closest("[data-mihome-remove-mapping]");
+  if (remove) remove.closest(".mihome-mapping-row")?.remove();
+  const save = event.target.closest("#mihome-save-mappings");
+  if (!save) return;
+  const mappings = $$(".mihome-mapping-row", $("#mihome-mapping-list")).map((row) => ({
+    alias: $("[data-mihome-alias]", row)?.value.trim() || "",
+    did: $("[data-mihome-did]", row)?.value.trim() || "",
+    category: "none",
+  })).filter((item) => item.alias || item.did);
+  await runMiHomeAction({ action: "mihome_save_mappings", mappings }, "米家设备映射已保存", save);
 });
 $("#refresh").addEventListener("click", async (event) => {
   event.currentTarget.classList.add("busy");

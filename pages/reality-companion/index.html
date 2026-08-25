@@ -25,6 +25,7 @@
       <nav class="nav" aria-label="设置导航">
         <button class="nav-item active" data-view="overview" type="button"><span aria-hidden="true">⌂</span><b>运行概览</b></button>
         <button class="nav-item" data-view="devices" type="button"><span aria-hidden="true">◫</span><b>设备与摄像头</b></button>
+        <button class="nav-item" data-view="home" type="button"><span aria-hidden="true">⌂</span><b>家居控制</b></button>
         <button class="nav-item" data-view="users" type="button"><span aria-hidden="true">◎</span><b>用户与提醒</b></button>
         <button class="nav-item" data-view="mobile" type="button"><span aria-hidden="true">▯</span><b>Android 网关</b></button>
       </nav>
@@ -126,6 +127,34 @@
             <aside class="user-rail"><div class="rail-head"><p>私聊用户</p><strong id="user-count">0 位</strong></div><div id="user-list" class="user-list"></div></aside>
             <div id="user-detail" class="user-detail"><div class="empty-state"><b>暂无可配置用户</b><span>用户完成私聊识别后会出现在这里。</span></div></div>
           </div>
+        </section>
+
+        <section class="view" data-panel="home">
+          <section class="panel-section">
+            <div class="section-head"><div><p>家居模块</p><h2>家庭服务配置</h2></div><span class="status-badge" id="home-badge">读取中</span></div>
+            <form id="home-form" class="settings-form">
+              <label class="switch-row full"><span><b>启用家庭服务</b><small>仅处理明确的打开/关闭请求；令牌只保存在现实触及插件配置中。</small></span><input id="home-enabled" type="checkbox" /><i aria-hidden="true"></i></label>
+              <div class="field-grid three">
+                <label class="field"><span>服务地址</span><input id="home-base-url" type="url" placeholder="http://127.0.0.1:8123" /></label>
+                <label class="field"><span>默认区域</span><input id="home-default-area" type="text" placeholder="客厅" /></label>
+                <label class="field"><span>请求超时（秒）</span><input id="home-timeout" type="number" min="1" max="30" step="1" value="5" /></label>
+              </div>
+              <label class="field full"><span>访问令牌</span><input id="home-access-token" type="password" autocomplete="new-password" placeholder="留空保持已配置令牌" /><small id="home-token-note">令牌不会回显，也不会下发到手机。</small></label>
+              <div class="form-actions"><button class="button primary" type="submit">保存家庭服务</button></div>
+            </form>
+          </section>
+
+          <section class="panel-section mihome-section">
+            <div class="section-head"><div><p>米家模块</p><h2>扫码登录与设备控制</h2></div><span class="status-badge" id="mihome-badge">检测中</span></div>
+            <div class="mihome-body">
+              <p class="mihome-intro">米家运行时已内置在现实触及插件中，账号授权、凭证保管、设备同步和控制都在这里完成。登录成功后会自动同步设备。</p>
+              <div class="form-actions"><button id="mihome-login" class="button primary" type="button">扫码登录米家</button><button id="mihome-sync" class="button secondary" type="button" disabled>同步设备</button><button id="mihome-logout" class="button danger" type="button" disabled>退出登录</button></div>
+              <div id="mihome-login-status" class="mihome-login-status" hidden></div>
+              <div id="mihome-feedback" class="mihome-feedback" hidden role="status" aria-live="polite"></div>
+              <div id="mihome-devices" class="mihome-devices"><div class="empty-state compact-empty"><b>正在读取米家状态</b><span>无需离开现实触及页面。</span></div></div>
+              <div id="mihome-mappings" class="mihome-mappings"></div>
+            </div>
+          </section>
         </section>
 
         <section class="view" data-panel="mobile">

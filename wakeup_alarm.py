@@ -803,6 +803,19 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
                         "telemetry": context.get("telemetry") if isinstance(context.get("telemetry"), dict) else {},
                     }
                 )
+        mihome_snapshot = {}
+        mihome_api_getter = getattr(self, "_mihome_api", None)
+        mihome_api = mihome_api_getter() if callable(mihome_api_getter) else None
+        snapshotter = getattr(mihome_api, "page_snapshot", None) if mihome_api is not None else None
+        if callable(snapshotter):
+            try:
+                mihome_snapshot = snapshotter()
+                if not isinstance(mihome_snapshot, dict):
+                    mihome_snapshot = {"available": True}
+                else:
+                    mihome_snapshot = {"available": True, **mihome_snapshot}
+            except Exception:
+                mihome_snapshot = {"available": False}
         return {
             "global_enabled": bool(getattr(self, "enable_experimental_bluetooth_wakeup", False)),
             "consent_version": self._REALITY_TOUCH_CONSENT_VERSION,
@@ -812,6 +825,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             "audio_output": self._reality_touch_audio_snapshot(),
             "camera": self._reality_touch_camera_page_snapshot(),
             "configuration": configuration,
+            "mihome": mihome_snapshot,
             "mobile_observations": mobile_observations,
             "counts": {
                 "users": len(rows),

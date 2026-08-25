@@ -42,6 +42,24 @@ def test_schema_is_valid_utf8_json() -> None:
     assert schema["camera"]["items"]["enabled"]["default"] is False
 
 
+def test_schema_object_entries_define_nested_items() -> None:
+    schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+
+    def check(node: object, path: str = "schema") -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                assert isinstance(node.get("items"), dict), f"{path} 缺少 object.items"
+                check(node["items"], f"{path}.items")
+            for key, value in node.items():
+                if key != "items":
+                    check(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                check(value, f"{path}[{index}]")
+
+    check(schema)
+
+
 def test_private_companion_uses_optional_bridge_instead_of_device_mixin() -> None:
     main = (PRIVATE_ROOT / "main.py").read_text(encoding="utf-8")
     bridge = (PRIVATE_ROOT / "reality_companion_bridge.py").read_text(encoding="utf-8")

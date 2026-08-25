@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import time
 import uuid
@@ -34,9 +35,21 @@ from .helpers import _now_ts, _safe_float, _safe_int, _single_line
 from .mobile_gateway import MOBILE_API_VERSION, MobileGatewayMixin
 from .wakeup_alarm import WakeupAlarmMixin
 
+try:
+    from .mihome_data_manager import MiHomeDataManager
+    from .mihome_client import MiHomeClient
+    from .mihome_web_api import MiHomeWebAPI
+except (ImportError, OSError, RuntimeError) as exc:  # Optional MiHome runtime.
+    MiHomeDataManager = None  # type: ignore[assignment,misc]
+    MiHomeClient = None  # type: ignore[assignment,misc]
+    MiHomeWebAPI = None  # type: ignore[assignment,misc]
+    _MIHOME_IMPORT_ERROR = str(exc)
+else:
+    _MIHOME_IMPORT_ERROR = ""
+
 
 PLUGIN_NAME = "astrbot_plugin_reality_companion"
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.4.0"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 MANAGED_PAGE_MESSAGE = (
     "当前能力已由“我会永远陪着你”统一管理，请前往陪伴插件的“陪伴面板”继续操作。"
@@ -129,6 +142,39 @@ def _reality_touch_camera_reply_needs_uncertain_fallback(text: str) -> bool:
 def get_reality_companion_api() -> Any | None:
     plugin = _active_plugin
     return getattr(plugin, "extension_api", None) if plugin is not None else None
+
+
+class RealityMiHomeExtensionAPI:
+    """Embedded MiHome surface used by both Reality Companion pages."""
+
+    def __init__(self, plugin: "RealityCompanionPlugin") -> None:
+        self._plugin = plugin
+
+    def page_snapshot(self) -> dict[str, Any]:
+        web_api = self._plugin.mihome_web_api
+        return web_api.extension_snapshot() if web_api is not None else {"available": False}
+
+    async def page_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str((payload or {}).get("action") or "").strip().lower()
+        web_api = self._plugin.mihome_web_api
+        if web_api is None:
+            raise ValueError(self._plugin.mihome_unavailable_reason())
+        handlers = {
+            "start_login": lambda: web_api.extension_start_login(),
+            "login_status": lambda: web_api.extension_login_status((payload or {}).get("qr_revision", "")),
+            "sync_devices": web_api.extension_sync_devices,
+            "logout": web_api.extension_logout,
+            "save_mappings": lambda: web_api.extension_save_mappings((payload or {}).get("mappings", [])),
+            "control_power": lambda: web_api.extension_control_power(
+                str((payload or {}).get("alias") or ""),
+                bool((payload or {}).get("is_on")),
+            ),
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            raise ValueError("不支持的米家页面操作")
+        result = await handler()
+        return {"ok": True, "result": result, "data": web_api.extension_snapshot()}
 
 
 class RealityCompanionExtensionAPI:
@@ -272,6 +318,14 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         global _active_plugin
         super().__init__(context)
         self.config = config
+        self.mihome_config = self.config.get("mihome") if isinstance(self.config.get("mihome"), dict) else {}
+        if isinstance(self.config, dict):
+            self.config["mihome"] = self.mihome_config
+        self.mihome_data_manager = None
+        self.mihome_client = None
+        self.mihome_web_api = None
+        self.mihome_extension_api = RealityMiHomeExtensionAPI(self)
+        self._init_embedded_mihome()
         self.extension_api = RealityCompanionExtensionAPI(self)
         self.data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -296,6 +350,48 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         }
         self._register_page_api()
         _active_plugin = self
+
+    def mihome_unavailable_reason(self) -> str:
+        if _MIHOME_IMPORT_ERROR:
+            return "现实触及内置米家运行时不可用，请安装米家依赖后重载插件"
+        return "现实触及内置米家运行时尚未初始化"
+
+    def _init_embedded_mihome(self) -> None:
+        """Initialize the embedded MiHome runtime without loading the old plugin."""
+        if MiHomeDataManager is None or MiHomeClient is None or MiHomeWebAPI is None:
+            logger.warning("[RealityCompanion] 米家内置运行时不可用: %s", _single_line(_MIHOME_IMPORT_ERROR, 180))
+            return
+        try:
+            self.mihome_data_manager = MiHomeDataManager(f"{PLUGIN_NAME}_mihome")
+            self._migrate_embedded_mihome_state()
+            self.mihome_client = MiHomeClient(self.mihome_data_manager)
+            self.client = self.mihome_client
+            self.data_manager = self.mihome_data_manager
+            self.mihome_web_api = MiHomeWebAPI(self)
+        except Exception as exc:
+            self.mihome_data_manager = None
+            self.mihome_client = None
+            self.mihome_web_api = None
+            logger.warning("[RealityCompanion] 初始化内置米家运行时失败: %s", _single_line(exc, 180))
+
+    def _migrate_embedded_mihome_state(self) -> None:
+        manager = self.mihome_data_manager
+        if manager is None:
+            return
+        source_dir = manager.data_dir.parent / "astrbot_plugin_mihome"
+        if source_dir == manager.data_dir or not source_dir.is_dir():
+            return
+        for name in ("auth.json", "state.json"):
+            source = source_dir / name
+            target = manager.data_dir / name
+            if target.exists() or not source.is_file():
+                continue
+            try:
+                shutil.copy2(source, target)
+                if name == "auth.json":
+                    manager.harden_auth_file()
+            except Exception as exc:
+                logger.warning("[RealityCompanion] 迁移米家 %s 失败: %s", name, _single_line(exc, 160))
 
     def _cfg(self, dotted_key: str, default: Any = None) -> Any:
         if dotted_key in self.config:
@@ -468,6 +564,16 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self._wakeup_contact_tasks.clear()
+        if self.mihome_web_api is not None:
+            try:
+                await self.mihome_web_api.terminate()
+            except Exception as exc:
+                logger.warning("[RealityCompanion] 停止内置米家 Web API 失败: %s", _single_line(exc, 160))
+        if self.mihome_client is not None:
+            try:
+                await self.mihome_client.terminate()
+            except Exception as exc:
+                logger.warning("[RealityCompanion] 停止内置米家客户端失败: %s", _single_line(exc, 160))
         await asyncio.to_thread(self._save_data_sync)
         if _active_plugin is self:
             _active_plugin = None
@@ -517,6 +623,11 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
             except Exception:
                 pass
         return None
+
+    def _mihome_api(self) -> Any | None:
+        """Return the embedded MiHome API owned by Reality Companion."""
+        api = getattr(self, "mihome_extension_api", None)
+        return api if getattr(self, "mihome_web_api", None) is not None else None
 
     def _normalize_group_config_value(self, group_key: str, key: str, value: Any) -> Any:
         defaults = _CAMERA_CONFIG_DEFAULTS if group_key == "camera" else _AUDIO_CONFIG_DEFAULTS
@@ -1304,21 +1415,34 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         return {"ok": True, "data": self._reality_touch_page_snapshot(), "integration": self.integration_status()}
 
     async def page_action(self) -> dict[str, Any]:
-        if self._private_companion_api() is not None:
-            return {
-                "ok": False,
-                "status": "managed_by_private_companion",
-                "message": MANAGED_PAGE_MESSAGE,
-            }
         if request is None:
             return {"ok": False, "message": "AstrBot 页面请求上下文不可用"}
-        payload = await request.json(default={}) or {}
+        try:
+            payload = await request.json(default={}) or {}
+        except (LookupError, RuntimeError):
+            # AstrBot exposes a request proxy; outside a registered handler it
+            # has no active context and should fail as a normal API response.
+            return {"ok": False, "message": "AstrBot 页面请求上下文不可用"}
         return await self._perform_page_action(payload)
 
     async def _perform_page_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = _single_line(payload.get("action"), 40).lower()
+        mihome_page_snapshot: dict[str, Any] | None = None
         try:
-            if action in {"scan_camera", "scan_cameras"}:
+            if action.startswith("mihome_"):
+                mihome_api = self._mihome_api()
+                handler = getattr(mihome_api, "page_action", None) if mihome_api is not None else None
+                if not callable(handler):
+                    raise ValueError(self.mihome_unavailable_reason())
+                mihome_payload = dict(payload)
+                mihome_payload["action"] = action.removeprefix("mihome_")
+                result = await handler(mihome_payload)
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    raise ValueError(str(result.get("message") or "米家操作未完成") if isinstance(result, dict) else "米家操作未完成")
+                mihome_page_snapshot = result.get("data") if isinstance(result.get("data"), dict) else {}
+                if isinstance(result.get("result"), dict):
+                    mihome_page_snapshot["mihome_action_result"] = result["result"]
+            elif action in {"scan_camera", "scan_cameras"}:
                 result = self._reality_touch_scan_camera_devices()
             elif action in {"save_global_config", "save_config"}:
                 result = await self._reality_touch_save_global_config(payload)
@@ -1451,6 +1575,8 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
         except Exception as exc:
             return {"ok": False, "message": _single_line(exc, 240)}
         snapshot = self._reality_touch_page_snapshot()
+        if mihome_page_snapshot is not None:
+            snapshot["mihome"] = mihome_page_snapshot
         if action == "test_camera" and isinstance(result, dict):
             preview = str(result.get("preview_data_url") or "")
             if preview.startswith("data:image/jpeg;base64,"):
@@ -1529,6 +1655,7 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
                 "enabled": self._mobile_enabled(),
                 "host": self._mobile_host(),
                 "port": self._mobile_port(),
+                "public_base_url": _single_line(self._cfg_str("mobile.public_base_url", ""), 300).rstrip("/"),
                 "allowed_user_id": self._mobile_allowed_user_id(),
                 "session_ttl_hours": self._cfg_int("mobile.session_ttl_hours", 168, 1, 720),
                 "location_ttl_seconds": self._mobile_location_ttl(),
@@ -1595,6 +1722,7 @@ class RealityCompanionPlugin(MobileGatewayMixin, WakeupAlarmMixin, Star):
             "enabled": self._coerce_config_bool(mobile.get("enabled"), False),
             "host": _single_line(mobile.get("host"), 120) or "0.0.0.0",
             "port": _safe_int(mobile.get("port"), 6322, 1, 65535),
+            "public_base_url": _single_line(mobile.get("public_base_url"), 300).rstrip("/"),
             "allowed_user_id": _single_line(mobile.get("allowed_user_id"), 120),
             "session_ttl_hours": _safe_int(mobile.get("session_ttl_hours"), 168, 1, 720),
             "location_ttl_seconds": _safe_int(mobile.get("location_ttl_seconds"), 900, 60, 86400),
