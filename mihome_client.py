@@ -155,6 +155,15 @@ class MiHomeClient:
                 ),
             )
 
+    @staticmethod
+    def _worker_environment() -> Dict[str, str]:
+        """Prevent plugin-vendored packages from leaking into worker imports."""
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
+        environment["PYTHONNOUSERSITE"] = "1"
+        return environment
+
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
         self.api = None
@@ -683,6 +692,7 @@ class MiHomeClient:
                 completed = subprocess.run(
                     [
                         sys.executable,
+                        "-I",
                         "-u",
                         worker_script,
                         model,
@@ -695,6 +705,7 @@ class MiHomeClient:
                     timeout=SPEC_FETCH_TIMEOUT,
                     check=False,
                     creationflags=creation_flags,
+                    env=self._worker_environment(),
                 )
                 if completed.returncode != 0:
                     raise MiHomeClientError(
@@ -1147,11 +1158,13 @@ class MiHomeClient:
             async with self._api_lock:
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable,
+                    "-I",
                     "-u",
                     self._worker_script,
                     self.data_manager.get_auth_path(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
+                    env=self._worker_environment(),
                 )
                 self._login_process = proc
                 if proc.stdout is None:

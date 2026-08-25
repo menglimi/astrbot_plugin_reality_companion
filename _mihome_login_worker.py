@@ -7,6 +7,36 @@ import stat
 from pathlib import Path
 from urllib import parse
 
+
+def _prefer_astrbot_runtime_packages() -> None:
+    """Keep vendored plugin dependencies from shadowing AstrBot's runtime."""
+    candidates = [
+        Path(sys.executable).resolve().parent / "Lib" / "site-packages",
+    ]
+    try:
+        import sysconfig
+
+        for key in ("purelib", "platlib"):
+            configured = sysconfig.get_paths().get(key)
+            if configured:
+                candidates.append(Path(configured))
+    except Exception:
+        pass
+
+    for candidate in reversed(candidates):
+        if not candidate.is_dir():
+            continue
+        normalized = os.path.normcase(str(candidate))
+        sys.path[:] = [
+            entry
+            for entry in sys.path
+            if os.path.normcase(str(entry or "")) != normalized
+        ]
+        sys.path.insert(0, str(candidate))
+
+
+_prefer_astrbot_runtime_packages()
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("mijiaAPI").setLevel(logging.WARNING)
 
